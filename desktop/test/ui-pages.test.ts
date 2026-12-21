@@ -1,3 +1,5 @@
+import { runInNewContext } from "node:vm";
+import { APPROVE_THREAD_FN } from "../src/main/adapter/muse/selectors";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UiWorkPool } from "../src/main/uiWorkPool";
 import { FakeAdapter } from "../src/main/adapter/fake";
@@ -14,6 +16,18 @@ describe("R99 per-job UI page leases", () => {
     expect([a.primary, b.primary]).toEqual([true, false]);
     expect(pool.acquire("A", "j1")).toBe(a);
     expect(pool.acquire("B", "j1").accountId).toBe("B");
+    pool.remove();
+  });
+  it("preview can follow the active secondary page after the primary job ends", () => {
+    const pool = new UiWorkPool((_id, key) => key, () => undefined);
+    const primary = pool.acquire("A", "first");
+    const secondary = pool.acquire("A", "second");
+    pool.acquire("B", "unrelated");
+    expect(pool.active("A")).toEqual([primary, secondary]);
+    pool.release("A", "first");
+    expect(pool.active("A")).toEqual([secondary]);
+    pool.release("A", "second");
+    expect(pool.active("A")).toEqual([]);
     pool.remove();
   });
   it("secondary pages close after 60 seconds idle, not while working; reuse cancels idle close", () => {
@@ -34,6 +48,43 @@ describe("R99 per-job UI page leases", () => {
     vi.advanceTimersByTime(60_000);
     expect(destroyed).toEqual([extra]);
     pool.remove();
+  });
+});
+
+describe("approval on a managed Muse thread", () => {
+  it("prefers Always allow, falls back to Allow, and ignores off-thread buttons", () => {
+    const mkButton = (innerText: string, disabled = false) => {
+      const attrs = new Map<string, string>();
+      return {
+        innerText, disabled, getClientRects: () => [{}],
+        getAttribute: (name: string) => attrs.get(name) ?? null,
+        hasAttribute: (name: string) => attrs.has(name),
+        setAttribute: (name: string, value: string) => attrs.set(name, value),
+        click: vi.fn(),
+      };
+    };
+    const allow = mkButton("Cho phép");
+    const always = mkButton("Luôn luôn   cho phép");
+    const fallback = mkButton("Allow");
+    const disabled = mkButton("Always allow", true);
+    const other = mkButton("Allow");
+    const location = { origin: "https://muse.ai", pathname: "/thread/other" };
+    const document = {
+      querySelectorAll: (selector: string) => selector === '[data-testid="hatch-inline-approval-card"]'
+        ? [{ querySelectorAll: () => [allow, always] }, { querySelectorAll: () => [disabled, fallback] }]
+        : [{ querySelectorAll: () => [other] }],
+    };
+    const approve = () => runInNewContext(`(${APPROVE_THREAD_FN})("https://muse.ai", "/thread/managed")`, { document, location });
+    approve();
+    expect(always.click).not.toHaveBeenCalled();
+    location.pathname = "/thread/managed";
+    approve();
+    approve();
+    expect(always.click).toHaveBeenCalledTimes(1);
+    expect(fallback.click).toHaveBeenCalledTimes(1);
+    expect(allow.click).not.toHaveBeenCalled();
+    expect(disabled.click).not.toHaveBeenCalled();
+    expect(other.click).not.toHaveBeenCalled();
   });
 });
 

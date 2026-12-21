@@ -1,4 +1,5 @@
 import type { JobKind, JobMode } from "../../../shared/types";
+import { VIDEO_SYSTEM_PREFIX } from "../../../shared/museExtend";
 export { buildMuseExtendMessage, MUSE_EXTEND_TEMPLATE_VERSION } from "../../../shared/museExtend";
 
 // The ONLY place that knows Muse's web URLs, selectors, texts and prompt templates (AGENTS.md).
@@ -95,11 +96,11 @@ export function classifyMuseReply(text: string): MuseReplyClass {
 
 /** Muse picks the mode from the message itself (no mode buttons). */
 export function buildMessage(kind: JobKind, mode: JobMode, prompt: string, referenceMedia?: "image" | "video"): string {
-  if (kind === "video" && mode === "reference" && referenceMedia === "video") return `Edit the attached video according to this request and return the edited MP4 video, not a still image. Use the uploaded video as the source, not a newly imagined scene: ${prompt}`;
   if (kind === "image" && mode === "text") return `Generate an image: ${prompt}`;
   if (kind === "image" && mode === "reference") return `Edit the attached image: ${prompt}`;
-  if (kind === "video" && mode === "text") return `Generate a short video: ${prompt}`;
-  return `Animate the attached image into a short video, using it as the first frame: ${prompt}`;
+  if (kind === "video" && mode === "reference" && referenceMedia === "video") return `${VIDEO_SYSTEM_PREFIX} Edit the attached video according to this request and return the edited MP4 video, not a still image. Use the uploaded video as the source, not a newly imagined scene: ${prompt}`;
+  if (kind === "video" && mode === "text") return `${VIDEO_SYSTEM_PREFIX} Generate a short video: ${prompt}`;
+  return `${VIDEO_SYSTEM_PREFIX} Animate the attached image into a short video, using it as the first frame: ${prompt}`;
 }
 
 export const CHROME_UA = (chromeVersion: string) =>
@@ -114,10 +115,10 @@ export const TIMEOUTS = {
   resumeLogin: 45_000,
   /** How long the signed-out page gets to show the remembered account. */
   resumeOffer: 20_000,
-  upload: 15_000,
-  videoUpload: 120_000,
   sendButton: 6_000,
   accept: 25_000,
+  videoPreview: 60_000,
+  videoReplyQuiet: 20_000,
   sessionFetch: 12_000,
   wakeFetch: 10_000,
   /**
@@ -185,6 +186,49 @@ export const ATTACHMENTS_FN = `(sel) => {
   document.querySelectorAll(sel.attachment).forEach((a) => add(a, a.getAttribute("data-testid") || ""));
   document.querySelectorAll(sel.agentMedia).forEach((m) => { const s = m.currentSrc || m.src || ""; if (s && !/avatar|emoji/i.test(s)) add(m.parentElement || m, "agent-media"); });
   return list;
+}`;
+
+/** Accept pending approvals only inside Muse's own inline approval cards on the managed thread. */
+export const APPROVE_THREAD_FN = `(origin, thread) => {
+  if (location.origin !== origin || location.pathname !== thread) return;
+  const priority = new Map([["always allow", 0], ["luôn luôn cho phép", 0], ["luôn cho phép", 0],
+    ["allow", 1], ["cho phép", 1], ["allow once", 1], ["cho phép một lần", 1]]);
+  const labelOf = button => (button.innerText || button.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ").toLowerCase();
+  for (const card of document.querySelectorAll('[data-testid="hatch-inline-approval-card"]')) {
+    const choices = Array.from(card.querySelectorAll("button,[role=button]"))
+      .filter(b => priority.has(labelOf(b)) && b.getClientRects().length > 0 && !b.disabled && b.getAttribute("aria-disabled") !== "true")
+      .sort((a, b) => priority.get(labelOf(a)) - priority.get(labelOf(b)));
+    const choice = choices[0];
+    if (!choice || choice.hasAttribute("data-muse4ai-approved")) continue;
+    choice.setAttribute("data-muse4ai-approved", "1");
+    choice.click();
+  }
+}`;
+
+/** Open only the unambiguous video cover from the current reply. */
+export const OPEN_VIDEO_COVER_FN = `function openVideoCover(sel, cover) {
+  if (document.querySelector(sel.dialog)) return false;
+  const matches = [...document.querySelectorAll(sel.attachment)]
+    .filter(a => /video/i.test(a.getAttribute("data-testid") || "") && !a.closest(sel.userBubbleExclude))
+    .filter(a => !a.querySelector("video[src], video source[src]"))
+    .map(a => a.querySelector("img"))
+    .filter(img => img && (img.currentSrc || img.src) === cover);
+  if (matches.length !== 1) return false;
+  matches[0].click();
+  return true;
+}`;
+
+/** A preview can revoke its blob URL on close. Keep a separate URL to the same file for the download. */
+export const READ_VIDEO_PREVIEW_FN = `async function readVideoPreview(sel) {
+  const videos = new Set([...document.querySelectorAll(sel.dialog)].flatMap(dialog => [...dialog.querySelectorAll("video")]));
+  if (videos.size !== 1) return null;
+  const [video] = videos;
+  const url = video.currentSrc || video.src || video.querySelector("source")?.src || "";
+  if (!/^(blob:|https?:)/i.test(url)) return null;
+  const vSrc = url.startsWith("blob:")
+    ? await fetch(url).then(r => r.ok ? r.blob() : null).then(blob => blob?.size ? URL.createObjectURL(blob) : "").catch(() => "")
+    : url;
+  return vSrc ? { src: vSrc, vSrc, iSrc: "", tid: "video", hasVideo: true, w: video.videoWidth, h: video.videoHeight } : null;
 }`;
 
 /**

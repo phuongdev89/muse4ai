@@ -76,10 +76,14 @@ export function museSandboxLocator(workspacePath: string): string | null {
   return `sandbox:/${p}`;
 }
 
+/** System instruction prepended to video requests so Muse returns only the video or an error without conversational filler. */
+export const VIDEO_SYSTEM_PREFIX =
+  "Do not reply with acknowledgments, confirmations, or any conversational text; return only the generated video or an error and say nothing else.";
+
 /** Main-only callers pass a validated locator. This renders text, never executes a command. */
 export function buildMuseExtendMessage(source: string, mode: "auto" | "directive", directive?: string | null): string {
   const description = mode === "directive" ? String(directive ?? "").trim() : "";
-  return `Extend the exact video ${JSON.stringify(source)} above by about 10 seconds. Use your available workspace tools (ffmpeg if available) to extract its actual last frame. Use that frame as the first frame of the continuation. Preserve the subject, scene, camera angle, motion and audio; no scene cut. Keep the entire original video unchanged, concatenate the continuation in your workspace and return one cumulative MP4, not only the new segment.${description ? ` Next scene instruction: ${description}` : ""}`;
+  return `${VIDEO_SYSTEM_PREFIX} Extend the exact video ${JSON.stringify(source)} above by about 10 seconds. Use your available workspace tools (ffmpeg if available) to extract its actual last frame. Use that frame as the first frame of the continuation. Preserve the subject, scene, camera angle, motion and audio; no scene cut. Keep the entire original video unchanged, concatenate the continuation in your workspace and return one cumulative MP4, not only the new segment.${description ? ` Next scene instruction: ${description}` : ""}`;
 }
 
 export interface MuseTurnSnapshot {

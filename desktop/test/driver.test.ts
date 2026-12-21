@@ -1,3 +1,7 @@
+import { closeSync, mkdtempSync, openSync, rmSync, truncateSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { MuseDriver, pickSource, type PageCtl } from "../src/main/adapter/muse/driver";
 import { AdapterError } from "../src/main/adapter/types";
@@ -9,10 +13,12 @@ interface Scene {
   sessions?: { status: number; body: Record<string, unknown> | null }[];
   ready?: boolean;
   login?: boolean;
-  send?: "ready" | "disabled" | "no-button";
+  send?: "ready" | "disabled" | "no-button" | (() => "ready" | "disabled" | "no-button");
   /** Page states returned to successive STATE reads after the send click. */
   states?: Partial<State>[];
   dialog?: string;
+  openVideoCover?: () => boolean;
+  previewVideo?: () => State["media"][number] | null;
   /** The page dies on this STATE read (eval fails, page comes back blank) — renderer crash/recycle. */
   crashAtState?: number;
   /** The Settings menu item only shows up after the menu was opened this many times (seen on the VPS: 1 in 10 reads). */
@@ -64,9 +70,10 @@ function fakePage(scene: Scene) {
         return r(scene.session ?? { status: 200, body: { status: "assigned", vm_state: "RUNNING" } });
       }
       if (code.includes("data-hatch-shell-hydration-state") && code.includes("hasTextarea")) return r({ ready: scene.ready ?? true, login: !!scene.login, loginText: "", hasBody: true, hasTextarea: true });
-      if (code.includes("data-muse4ai-send")) return r(scene.send ?? "ready");
+      if (code.includes("data-muse4ai-send")) return r(typeof scene.send === "function" ? scene.send() : scene.send ?? "ready");
+      if (code.includes("input.setAttribute(sel.uploadMark") || code.includes('querySelectorAll("button[aria-label]")')) return r(true);
       if (code.includes("HTMLTextAreaElement.prototype")) {
-        value = JSON.parse(code.slice(code.lastIndexOf(",") + 1, -1));
+        value = JSON.parse(/,("(?:[^"\\]|\\.)*")\)$/.exec(code)![1]);
         return r(true);
       }
       if (code.includes(".value || \"\"")) return r(value);
@@ -84,6 +91,8 @@ function fakePage(scene: Scene) {
         if (s.path) cur = "https://muse.ai" + s.path;
         return r({ ...BASE, ...s });
       }
+      if (code.includes("openVideoCover")) return r(scene.openVideoCover?.() ?? false);
+      if (code.includes("readVideoPreview")) return r(scene.previewVideo?.() ?? null);
       if (code.includes("querySelectorAll(sel.dialog)")) return r(scene.dialog ?? "");
       if (code.includes("querySelectorAll(sel.settingsDock)")) {
         opens++;
@@ -257,6 +266,58 @@ describe("MuseDriver.submit", () => {
     expect(r.remoteRef).toBe("/thread/5f0c2a7e-1b2c-4d5e-8f90-1234567890ab");
     expect(m.clicks()).toBe(1);
   });
+  it("waits for Send to enable after a video reference image is already visible", async () => {
+    const start = clock;
+    const ref = "/thread/5f0c2a7e-1b2c-4d5e-8f90-1234567890ab";
+    const m = mk({ send: () => clock - start < 10_000 ? "disabled" : "ready", states: [{ path: ref }] });
+    await expect(m.d.submit({ ...spec, kind: "video", mode: "reference", referencePaths: [fileURLToPath(new URL("../resources/icon.png", import.meta.url))] }, hooks()))
+      .resolves.toMatchObject({ remoteRef: ref });
+    expect(m.clicks()).toBe(1);
+  });
+
+  it("uses one attachment deadline based on total size and file count", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "muse-send-"));
+    try {
+      const references = ["a.png", "b.png"].map((name) => join(dir, name));
+      for (const path of references) {
+        closeSync(openSync(path, "w"));
+        truncateSync(path, 1.25 * 1024 * 1024);
+      }
+      const request = { ...spec, kind: "video" as const, mode: "reference" as const, referencePaths: references };
+      const ref = "/thread/5f0c2a7e-1b2c-4d5e-8f90-1234567890ab";
+      const start = clock;
+      const ready = mk({ send: () => clock - start < 89_000 ? "disabled" : "ready", states: [{ path: ref }] });
+      await expect(ready.d.submit(request, hooks())).resolves.toMatchObject({ remoteRef: ref });
+
+      const next = clock;
+      const disabled = mk({ send: "disabled" });
+      await expect(disabled.d.submit(request, hooks())).rejects.toMatchObject({ cls: "PRE_SUBMIT_TRANSIENT" });
+      // (floor(2.5) + 1) × 2 × 15 seconds, within one polling interval.
+      expect(clock - next).toBeGreaterThanOrEqual(90_000);
+      expect(clock - next).toBeLessThan(90_150);
+      expect(disabled.clicks()).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks the new Send button when the composer rerenders during pacing", async () => {
+    let marked = false;
+    const ref = "/thread/5f0c2a7e-1b2c-4d5e-8f90-1234567890ab";
+    const f = fakePage({ send: () => { marked = true; return "ready"; }, states: [{ path: ref }] });
+    const click = f.page.click;
+    f.page.click = async (selector) => marked && click(selector);
+    const d = new MuseDriver({
+      page: () => f.page,
+      exitIp: async () => ({ ip: "1.1.1.1", country: "US" }),
+      now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+      beforeSend: async () => { marked = false; },
+    });
+    await expect(d.submit(spec, hooks())).resolves.toMatchObject({ remoteRef: ref });
+    expect(f.clicks()).toBe(1);
+  });
+
   it("a missing send button is a UI change and nothing is sent", async () => {
     const m = mk({ send: "no-button" });
     await expect(m.d.submit(spec, hooks())).rejects.toMatchObject({ cls: "UI_CHANGED" });
@@ -285,7 +346,7 @@ describe("MuseDriver.observe", () => {
     expect(r.media).toEqual([{ src: "blob:img", kind: "image", width: 1920, height: 1280 }]);
   });
   it("a text-only reply that stays the same becomes CONTENT_REFUSED with Muse's words, after one fresh look at the thread", async () => {
-    const m = mk({ states: [{ path: ref, stop: true }, { path: ref, agentCount: 1, agentText: "I can't help with that." }] });
+    const m = mk({ states: [{ path: ref, stop: true }, { path: ref, agentCount: 1, agentText: "I can't generate that because of our policy." }] });
     await m.d.submit(spec, hooks());
     await expect(m.d.observe(ref, "image", { signal: new AbortController().signal, timeoutMs: 600_000 })).rejects.toMatchObject({ cls: "CONTENT_REFUSED" });
     expect(m.log.filter((l) => l === "load https://muse.ai" + ref)).toHaveLength(1);
@@ -297,6 +358,15 @@ describe("MuseDriver.observe", () => {
     const r = await m.d.observe(ref, "image", { signal: new AbortController().signal, timeoutMs: 600_000 });
     expect(r.media).toEqual([{ src: "blob:img", kind: "image", width: 1920, height: 1280 }]);
     expect(m.log.filter((l) => l === "load https://muse.ai" + ref)).toHaveLength(1);
+  });
+  it("keeps following plain text replies until a later image arrives", async () => {
+    const preamble = { path: ref, agentCount: 1, agentText: "Let me think about the composition." };
+    const r = await obs({ states: [
+      ...Array.from({ length: 40 }, () => preamble),
+      { ...preamble, agentCount: 2, agentText: "I have a color palette in mind." },
+      { ...preamble, agentCount: 3, media: [img] },
+    ] });
+    expect(r.media.map((m) => m.src)).toEqual(["blob:img"]);
   });
   it("Muse's follow-up offer without any attachment is never a refusal (keeps waiting → ambiguous at the timeout)", async () => {
     for (const t of ["Want me to animate this one next?", "Want me to bring it to life next?\n\nTurn this into a short video"]) {
@@ -310,6 +380,33 @@ describe("MuseDriver.observe", () => {
     const cover = { tid: "hatch-chat-attachment-presentation-video", hasVideo: false, src: "blob:cover", vSrc: "", iSrc: "blob:cover", w: 1280, h: 720 };
     const video = { ...cover, hasVideo: true, src: "blob:v", vSrc: "blob:v" };
     const done = { path: ref, agentCount: 1, agentText: "Here is your video." };
+    it("opens the cover in a second reply and returns both actual video sources", async () => {
+      let opened = false;
+      const preview = { ...video, src: "blob:second", vSrc: "blob:second" };
+      const r = await obs({
+        states: [
+          { ...done, media: [video] },
+          ...Array.from({ length: 4 }, () => ({ ...done, media: [video] })),
+          { ...done, agentCount: 2, media: [video, cover] },
+        ],
+        openVideoCover: () => { opened = true; return true; },
+        previewVideo: () => opened ? preview : null,
+      }, "video");
+      expect(r.media.map((m) => m.src)).toEqual(["blob:v", "blob:second"]);
+    });
+
+    it("reports the thread path that appears after submit initially returns without one", async () => {
+      const coverPage = { ...done, media: [video] };
+      const m = mk({ states: [
+        ...Array.from({ length: 17 }, () => ({ path: "/thread/new", stop: true })),
+        coverPage,
+      ] });
+      const accepted = await m.d.submit({ ...spec, kind: "video" }, hooks());
+      expect(accepted.remoteRef).toBeNull();
+      const discovered: string[] = [];
+      await m.d.observe(null, "video", { signal: new AbortController().signal, timeoutMs: 120_000, onRemoteRef: (path: string) => discovered.push(path) });
+      expect(discovered).toEqual([ref]);
+    });
     it("is never reported as an image: the job waits and ends unverified (not failed) at the timeout", async () => {
       const m = mk({ states: [{ path: ref, stop: true }, { ...done, media: [cover] }] });
       await m.d.submit({ ...spec, kind: "video" }, hooks());

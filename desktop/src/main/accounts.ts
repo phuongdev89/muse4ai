@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { app, BrowserWindow, net, session, type Session, type WebContents } from "electron";
-import { CHROME_UA, MUSE } from "./adapter/muse/selectors";
+import { APPROVE_THREAD_FN, CHROME_UA, MUSE, THREAD_PATH_RE, TIMEOUTS } from "./adapter/muse/selectors";
 import { classifyLoadError, MuseDriver } from "./adapter/muse/driver";
 import { VibesDriver } from "./adapter/vibes/driver";
 import { isLoginPopupAllowed, isVibesAgeBlock, VIBES } from "./adapter/vibes/protocol";
@@ -70,6 +70,7 @@ export class AccountManager implements AccountUi {
   private idleTimer: NodeJS.Timeout;
   /** Build 2.0 R94 — one hidden light page per account for the direct channel (no Muse UI, same session/proxy). */
   private channelWindows = new Map<string, BrowserWindow>();
+  private httpThreads = new Map<string, { accountId: string; win: BrowserWindow; stop: () => void }>();
   private workWindows = new Map<string, { accountId: string; win: BrowserWindow }>();
   private workPool = new UiWorkPool<MuseAdapter>(
     (id, key, primary) => {
@@ -524,22 +525,88 @@ export class AccountManager implements AccountUi {
     }
   }
 
+  /** UI for an already accepted direct-channel turn. It never drives the composer. */
+  watchHttpThread(accountId: string, jobId: string, sessionId: string, signal: AbortSignal): () => void {
+    const thread = `/thread/${sessionId}`;
+    if (!THREAD_PATH_RE.test(thread) || signal.aborted) return () => undefined;
+    this.httpThreads.get(jobId)?.stop();
+    let timer: NodeJS.Timeout | undefined;
+    let stopped = false;
+    let win: BrowserWindow | undefined;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      signal.removeEventListener("abort", stop);
+      if (timer) clearTimeout(timer);
+      if (this.httpThreads.get(jobId)?.stop === stop) this.httpThreads.delete(jobId);
+      if (win && !win.isDestroyed()) win.destroy();
+    };
+    signal.addEventListener("abort", stop, { once: true });
+    const open = async () => {
+      const accountSession = this.sessionFor(accountId);
+      await this.proxyInForce(accountId);
+      if (stopped || this.quitting) return stop();
+      win = new BrowserWindow({
+        show: false, width: 1280, height: 860,
+        webPreferences: { session: accountSession, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+      });
+      const contents = win.webContents;
+      contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+      contents.setWindowOpenHandler(() => ({ action: "deny" }));
+      contents.setAudioMuted(true);
+      this.httpThreads.set(jobId, { accountId, win, stop });
+      const page = new WebPage(contents, () => this.proxyInForce(accountId));
+      await page.load(MUSE.origin + thread, TIMEOUTS.pageLoad);
+      const poll = async () => {
+        if (stopped || contents.isDestroyed()) return stop();
+        await page.eval(`(${APPROVE_THREAD_FN})(${JSON.stringify(MUSE.origin)},${JSON.stringify(thread)})`, 4_000).catch(() => undefined);
+        if (!stopped) timer = setTimeout(() => void poll(), 1_000);
+      };
+      void poll();
+    };
+    void open().catch((error) => {
+      if (!stopped) this.host.log?.("warn", "could not open managed Muse thread", { id: accountId, jobId, error: redact(error) });
+      stop();
+    });
+    return stop;
+  }
+
+  private previewWindow(accountId: string): BrowserWindow | undefined {
+    const primary = this.windows.get(slotKey(accountId, "muse"));
+    const workers = this.workPool.active(accountId).map((adapter) => {
+      const key = this.workKeys.get(adapter);
+      return key ? this.workWindows.get(key)?.win : primary;
+    });
+    const worker = workers.find(w => w && !w.isDestroyed());
+    if (worker) return worker;
+    const httpWorker = [...this.httpThreads.values()].find(entry => entry.accountId === accountId && !entry.win.isDestroyed());
+    if (httpWorker) return httpWorker.win;
+    return this.windows.get(slotKey(accountId, this.host.activeSite?.(accountId) ?? "muse"));
+  }
+
   startPreview(accountId: string): void {
     this.stopPreview(accountId);
+    let capturing = false;
     const tick = async () => {
-      const site = this.host.activeSite?.(accountId) ?? "muse";
-      const w = this.windows.get(slotKey(accountId, site));
-      if (!w || w.isDestroyed() || !w.webContents.getURL()) return this.host.onPreviewFrame(accountId, "");
+      if (capturing || this.previews.get(accountId) !== timer) return;
+      const w = this.previewWindow(accountId);
+      const url = w && !w.isDestroyed() ? w.webContents.getURL() : "";
+      if (!w || !url) return this.host.onPreviewFrame(accountId, "");
+      capturing = true;
       try {
         const img = await w.webContents.capturePage();
+        if (this.previews.get(accountId) !== timer || this.previewWindow(accountId) !== w || w.isDestroyed() || w.webContents.getURL() !== url) return;
         const resized = img.getSize().width > 960 ? img.resize({ width: 960 }) : img;
         this.host.onPreviewFrame(accountId, "data:image/jpeg;base64," + resized.toJPEG(70).toString("base64"));
       } catch {
         /* ignore */
+      } finally {
+        capturing = false;
       }
     };
+    const timer = setInterval(() => void tick(), 1_000);
+    this.previews.set(accountId, timer);
     void tick();
-    this.previews.set(accountId, setInterval(() => void tick(), 1000)); // ≤ 2 frames/s
   }
 
   stopPreview(accountId: string): void {
@@ -637,6 +704,7 @@ export class AccountManager implements AccountUi {
     this.stopPreview(accountId);
     this.extra.forget(accountId);
     this.workPool.remove(accountId);
+    for (const entry of this.httpThreads.values()) if (entry.accountId === accountId) entry.stop();
     this.destroyChannel(accountId);
     for (const s of ["muse", "vibes"] as Site[]) {
       const key = slotKey(accountId, s);
@@ -806,6 +874,7 @@ export class AccountManager implements AccountUi {
   closeAll(): void {
     this.quitting = true;
     this.workPool.remove();
+    for (const entry of this.httpThreads.values()) entry.stop();
     clearInterval(this.idleTimer);
     for (const id of this.previews.keys()) this.stopPreview(id);
     for (const w of this.windows.values()) if (!w.isDestroyed()) w.destroy();

@@ -7,6 +7,7 @@ import { fakeVibesMp4 } from "./vibes/fake";
 import { uploadTarget, uploadToWorkspace, type FsOp, type FsReply } from "../../shared/gateway/upload";
 import { PfsResult } from "../../shared/gateway/bridge";
 import { profileRawPath, runProfileFs, type PfsOp, type PfsReply } from "../../shared/gateway/profileFs";
+import { VIDEO_SYSTEM_PREFIX } from "../../shared/museExtend";
 import { FakeMuseFs } from "./fakeMuseFs";
 
 // Scripted fake of one account's direct channel (Build 2.0 tests and demo/E2E mode). Simulates Muse conversations
@@ -88,6 +89,7 @@ interface Turn {
 
 /** Default fake Muse: the app's image/video templates get a file (seeded by the prompt), anything else a text answer. */
 export function defaultFakeReply(prompt: string, _items?: unknown, turnIndex = 0): FakeReply {
+  if (prompt.startsWith(VIDEO_SYSTEM_PREFIX + " ")) prompt = prompt.slice(VIDEO_SYSTEM_PREFIX.length + 1);
   // An extend step (buildMuseExtendMessage) in a conversation whose first turn made a 10 s video: one cumulative MP4
   // of (turn + 1) × 10 s, as live Muse did on 03/11 (the source re-attachment is modelled in the tests that need it).
   if (prompt.startsWith("Extend the exact video")) return { text: "Here is the cumulative video", files: [{ name: `extended-${turnIndex}.mp4`, mime: "video/mp4", bytes: fakeVibesMp4((turnIndex + 1) * 10_000, turnIndex) }] };

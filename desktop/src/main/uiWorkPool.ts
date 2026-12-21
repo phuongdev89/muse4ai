@@ -19,6 +19,10 @@ export class UiWorkPool<T> {
     return value;
   }
 
+  active(accountId: string): T[] {
+    return [...this.slots.values()].filter(s => s.accountId === accountId && s.jobId !== null).map(s => s.value);
+  }
+
   release(accountId: string, jobId: string): void {
     for (const [key, s] of this.slots) {
       if (s.accountId !== accountId || s.jobId !== jobId) continue;

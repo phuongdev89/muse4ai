@@ -210,6 +210,10 @@ export interface GwSessionState {
   updatedAtMs: number | null;
 }
 
+export function sessionIsRunning(st: GwSessionState): boolean {
+  return !!st.status && RUNNING.has(st.status);
+}
+
 /** `/api/session/list` → id + state only (titles and snippets never leave the page). Null for an unknown shape. */
 export function normaliseSessionList(data: unknown): ({ id: string } & GwSessionState)[] | null {
   if (!isObj(data)) return null;

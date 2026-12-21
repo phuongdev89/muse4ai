@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { CHAT_OUTPUT_FILE_MAX_BYTES, leafName, limitOutputs, outputExt, samePrompt, truncateUtf8 } from "../shared/chat";
 import type { SendItem } from "../shared/gateway/bridge";
-import { sessionSaysDone, turnLooksDone, TERMINAL_STATUS, type GwEvent, type GwFile, type GwHistory, type GwTurn } from "../shared/gateway/events";
+import { sessionSaysDone, sessionIsRunning, turnLooksDone, TERMINAL_STATUS, type GwEvent, type GwFile, type GwHistory, type GwTurn } from "../shared/gateway/events";
 import type { HttpReason } from "../shared/execution";
 import { fittedName, isShrinkableImage, type FittedImage } from "../shared/imageFit";
 import { ERROR_LABEL } from "../shared/jobMachine";
@@ -45,6 +45,7 @@ export interface RunnerOps {
   /** Image/video asset with lineage (same as the UI path); a video carries its `gw:` Muse source so it can be extended. */
   insertMediaAsset(job: JobRow, accountId: string, stored: { path: string; sha256: string; mime: string; width: number; height: number; durationMs: number | null; bytes: number }, museSource?: { conversation: string; turn: string; output: string }): Asset;
   completeChainStep?(jobId: string): void;
+  watchHttpThread?(accountId: string, jobId: string, sessionId: string, signal: AbortSignal): () => void;
   /** Issue #27 — see CoordinatorDeps.shrinkImage. */
   shrinkImage?(bytes: Uint8Array, maxBytes: number): FittedImage | null;
 }
@@ -106,6 +107,7 @@ export class HttpJobRunner {
     // R94: the idle close counts this run as use from its first step to its last download (uploads, the pacing wait
     // and downloads track no turn; before 01/11 a close in that gap made a queued send look lost → NOT_ACCEPTED).
     const release = this.o.exec.hold(accountId);
+    let stopWatching: (() => void) | undefined;
     try {
       if (!reconcile) {
         let ch;
@@ -200,6 +202,7 @@ export class HttpJobRunner {
       }
       if (job.state === "submitted") job = this.o.setJob(job.id, "generating");
       if (!["generating", "downloading", "download_retry"].includes(job.state)) return;
+      if (job.remoteSessionId) stopWatching = this.o.watchHttpThread?.(accountId, job.id, job.remoteSessionId, abort.signal);
       const turn = await this.follow(job.id, accountId, abort.signal, fail);
       if (!turn) return;
       throwIfAborted(abort.signal);
@@ -225,6 +228,7 @@ export class HttpJobRunner {
       }
       throw e;
     } finally {
+      stopWatching?.();
       release();
     }
   }
@@ -413,37 +417,40 @@ export class HttpJobRunner {
     const timeout = job.operation === "extend" ? Math.max(t.timeoutMs[kind], MUSE_EXTEND_TIMEOUT_MS) : t.timeoutMs[kind];
     const start = Date.now();
     let wake: (() => void) | null = null;
-    let completed = false;
     let channelDownSince: number | null = null;
     const eventFiles: GwFile[] = [];
     const off = this.o.exec.track(accountId, sid, (e) => {
       if (e.kind === "channel") channelDownSince = e.open ? null : (channelDownSince ?? Date.now());
-      else if ((e as GwEvent).kind === "status" && TERMINAL_STATUS.has((e as GwEvent).status ?? "")) completed = true;
       else if ((e as GwEvent).kind === "files") for (const f of (e as GwEvent).files ?? []) if (!eventFiles.some((x) => x.path === f.path)) eventFiles.push(f);
       wake?.();
     });
-    let lastDone: { at: number; updated: number | null } | null = null;
+    type OutputObservation = { at: number; sig: string; text: string };
+    let lastDone: OutputObservation | null = null;
     let streamLostCounted = false;
-    // A media turn that looks done without its image/video yet: re-read for up to mediaGraceMs (HTTP_MEDIA_GRACE_MS).
-    let mediaWaitSince: number | null = null;
     // A reply with no final answer message (files only, live 01/11): the conversation list must say done on two reads
     // a stable gap apart with the same output, so a list that still shows the previous turn never ends this one.
-    let sessionDoneSince: { at: number; sig: string } | null = null;
+    let sessionDoneSince: OutputObservation | null = null;
     let sessionCheckedAt = 0;
+    let sessionRunning = false;
+    let pollMs = t.historyFallbackMs;
     try {
       for (;;) {
         throwIfAborted(signal);
-        const waitMs = mediaWaitSince !== null || sessionDoneSince ? t.stableGapMs : completed ? 0 : lastDone ? t.stableGapMs : t.historyFallbackMs;
+        const waitMs = Math.max(0, Math.min(pollMs, timeout - (Date.now() - start)));
         if (waitMs > 0) {
           await new Promise<void>((res) => {
-            const timer = setTimeout(res, waitMs);
-            wake = () => {
+            const finish = () => {
               clearTimeout(timer);
+              signal.removeEventListener("abort", finish);
               res();
             };
-            signal.addEventListener("abort", () => res(), { once: true });
+            const timer = setTimeout(finish, waitMs);
+            wake = finish;
+            signal.addEventListener("abort", finish, { once: true });
           });
           wake = null;
+        } else if (channelDownSince !== null) {
+          await sleep(pollMs, signal);
         }
         throwIfAborted(signal);
         job = this.o.repo.getJob(jobId)!;
@@ -451,7 +458,7 @@ export class HttpJobRunner {
         try {
           const ch = await this.o.exec.ensureConnected(accountId, signal);
           hist = await ch.history(sid);
-          channelDownSince = null;
+          channelDownSince = hist ? null : (channelDownSince ?? Date.now());
         } catch (e) {
           if (e instanceof ChannelError && (SIGNAL_CLASS[e.reason] || e.reason === "proxy")) throw e;
           if (e instanceof AbortedError) throw e;
@@ -472,32 +479,46 @@ export class HttpJobRunner {
         // Workspace files of the turns before this one (an extend reply re-attaches its source: never the result).
         const result = (): { turn: GwTurn; files: GwFile[]; earlier: Set<string> } => ({ turn: turn!, files: files(), earlier: new Set(hist!.turns.slice(0, Math.max(0, hist!.turns.indexOf(turn!))).flatMap((x) => x.files.map((f) => f.path))) });
         const looksDone = !!turn && turnLooksDone(turn);
+        const failed = !!turn?.status && turn.status !== "completed" && TERMINAL_STATUS.has(turn.status);
+        const currentFiles = files();
+        const reply = turn?.assistant?.text ?? "";
+        const sig = JSON.stringify([turn?.assistant?.updatedAtMs, turn?.status, currentFiles.map((f) => f.path), turn?.choices]);
         let sessionDone = false;
-        // Only a turn with output is checked (one list read per stable gap): Muse still thinking costs no extra reads.
-        if (turn && !looksDone && (files().length > 0 || !!turn.assistant?.text) && Date.now() - sessionCheckedAt >= t.stableGapMs - 5) {
+        // An assistant message can be completed while the conversation is still working on later messages.
+        if (turn && (!looksDone || kind === "chat") && (currentFiles.length > 0 || reply) && Date.now() - sessionCheckedAt >= t.stableGapMs - 5) {
           sessionCheckedAt = Date.now();
           const st = await this.sessionState(accountId, sid, signal);
-          const sig = `${files().length}|${turn.assistant?.updatedAtMs ?? ""}|${turn.assistant?.text.length ?? -1}`;
-          if (!sessionSaysDone(st, turn, files().length)) sessionDoneSince = null;
-          else if (sessionDoneSince && sessionDoneSince.sig === sig && Date.now() - sessionDoneSince.at >= t.stableGapMs - 5) sessionDone = true;
-          else if (!sessionDoneSince || sessionDoneSince.sig !== sig) sessionDoneSince = { at: Date.now(), sig };
-        } else if (looksDone) sessionDoneSince = null;
-        if (turn && (looksDone || sessionDone)) {
-          const upd = turn.assistant?.updatedAtMs ?? null;
-          const prev = lastDone as { at: number; updated: number | null } | null;
-          const done = sessionDone || completed || (!!turn.status && TERMINAL_STATUS.has(turn.status)) || (!!prev && prev.updated === upd && Date.now() - prev.at >= t.stableGapMs - 5);
-          if (done) {
-            const waitForMedia = kind !== "chat" && turn.status !== "failed" && !wantedMedia(kind, files()).length;
-            if (!waitForMedia) return result();
-            mediaWaitSince ??= Date.now();
-            if (Date.now() - mediaWaitSince >= t.mediaGraceMs) return result();
+          if (st) sessionRunning = sessionIsRunning(st);
+          const prev = sessionDoneSince as OutputObservation | null;
+          if (!sessionSaysDone(st, turn, currentFiles.length)) sessionDoneSince = null;
+          else if (prev?.sig !== sig || prev.text !== reply) sessionDoneSince = { at: Date.now(), sig, text: reply };
+          else sessionDone = Date.now() - prev.at >= t.stableGapMs - 5;
+        }
+        const done = looksDone || sessionDone;
+        const expired = Date.now() - start >= timeout;
+        pollMs = sessionDoneSince ? t.stableGapMs : t.historyFallbackMs;
+        if (turn && done) {
+          if (failed) return result();
+          const prev = lastDone as OutputObservation | null;
+          lastDone = prev?.sig === sig && prev.text === reply && !(kind === "chat" && sessionRunning)
+            ? prev
+            : { at: Date.now(), sig, text: reply };
+          const quietFor = Date.now() - lastDone.at;
+          if (kind === "chat") {
+            if (!sessionRunning && (quietFor >= t.historyFallbackMs || expired)) return result();
+            pollMs = t.stableGapMs;
+          } else {
+            const hasMedia = wantedMedia(kind, currentFiles).length > 0;
+            if (hasMedia && (sessionDone || turn.status === "completed" || quietFor >= t.stableGapMs - 5 || expired)) return result();
+            const cls = classifyMuseReply(reply);
+            const needsInputOrFailed = !!turn.choices?.length || cls === "quota" || cls === "refused" || cls === "provider_error";
+            if (expired || (!hasMedia && needsInputOrFailed && quietFor >= t.mediaGraceMs)) return result();
+            // Text and previews can arrive well before the requested file. After the initial grace, poll at the
+            // normal fallback rate and keep the subscription alive until the job deadline.
+            pollMs = quietFor < t.mediaGraceMs ? t.stableGapMs : t.historyFallbackMs;
           }
-          if (!done || prev?.updated !== upd) lastDone = { at: Date.now(), updated: upd };
         } else lastDone = null;
-        if (Date.now() - start >= timeout) {
-          // R94/AC-GW-10: this read was the last; a turn still running is never taken as done (partial text was
-          // returned as the answer before 01/11) and never resent — it goes to review.
-          if (turn && (turnLooksDone(turn) || sessionDone)) return result();
+        if (expired) {
           throw new TurnFailed("UNKNOWN", `Muse chưa xong sau ${Math.round(timeout / 60_000)} phút`, true);
         }
       }

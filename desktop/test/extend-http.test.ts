@@ -3,7 +3,7 @@ import type { FakeReply } from "../src/main/adapter/fakeGateway";
 import { fakeVibesMp4 } from "../src/main/adapter/vibes/fake";
 import { sourceInHistory } from "../src/main/httpRunner";
 import type { GwHistory, GwTurn } from "../src/shared/gateway/events";
-import { museSandboxLocator } from "../src/shared/museExtend";
+import { museSandboxLocator, VIDEO_SYSTEM_PREFIX } from "../src/shared/museExtend";
 import { anyPathSupports, jobNeeds } from "../src/shared/pathCapability";
 import { makeApi, type ApiRig } from "./apiHelpers";
 import { job, makeHarness, seedAccounts, textJob, type Harness } from "./helpers";
@@ -24,6 +24,7 @@ const SEC = 1_000;
 
 /** Fake Muse on the channel: a video prompt gets a 10 s MP4; an extend step gets (turn+1)×10 s and re-attaches the source like live 03/11. */
 function museReply(prompt: string, _items: unknown, turn: number): FakeReply {
+  if (prompt.startsWith(VIDEO_SYSTEM_PREFIX + " ")) prompt = prompt.slice(VIDEO_SYSTEM_PREFIX.length + 1);
   if (prompt.startsWith("Extend the exact video")) {
     const source = /sandbox:\/\/workspace\/[^\s]+\.mp4/.exec(prompt)?.[0] ?? "";
     return {

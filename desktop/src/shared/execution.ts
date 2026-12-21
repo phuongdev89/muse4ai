@@ -38,8 +38,8 @@ export const HTTP_RECONCILE_READS = 3;
 export const HTTP_RECONCILE_SPAN_MS = 120_000;
 export const HTTP_RECONCILE_GIVE_UP_MS = 2 * 60 * 60_000;
 export const HTTP_STABLE_READ_GAP_MS = 5_000;
-/** A media turn that looks finished but shows no image/video yet is re-read this long: Muse posts the media presentation
- * a moment after the final message (live 01/11: 0.3 s, one of 10 images was missed). */
+/** Read missing-media turns more frequently during this period. A confirmed refusal, failure or choice can be
+ * handled after the grace. Ordinary text-only replies stay under observation through the job deadline. */
 export const HTTP_MEDIA_GRACE_MS = 30_000;
 export const HTTP_IDLE_CLOSE_MS = 60_000;
 export const HTTP_PAGE_UNLOAD_MS = 5 * 60_000;

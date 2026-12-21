@@ -61,6 +61,7 @@ export interface SubmitHooks {
 export interface ObserveHooks {
   signal: AbortSignal;
   timeoutMs: number;
+  onRemoteRef?: (ref: string) => void;
 }
 
 export class AdapterError extends Error {

@@ -181,8 +181,43 @@ describe("Build 2.0 — chat over the direct channel (R81–R85, R93–R95)", ()
     expect(h.repo.assetsForJob(img)).toHaveLength(1);
   });
 
-  it("live 01/11 + H53-04: a late image is collected; a missing file with an answer is retained for review after the grace", async () => {
-    h = makeHarness({ gw: () => ({ reply: (p) => ({ ...defaultFakeReply(p), filesLateMs: p.includes("never") ? 60_000 : 60 }) }) });
+  it("collects ten successive terminal assistant messages while the conversation is still running", async () => {
+    const messages = Array.from({ length: 10 }, (_, i) => String(i + 1));
+    h = makeHarness({ gw: () => ({ holdTurns: true, reply: () => ({ text: messages.join("\n\n") }) }) });
+    const [a] = await seedAccounts(h, ["Mây"]);
+    const channel = new FakeHttpChannel(a, h.gwCfg(a));
+    h.channels.set(a, channel);
+    const history = channel.history.bind(channel);
+    let reads = 0;
+    channel.history = async (sid) => {
+      const result = await history(sid);
+      const turn = result.turns.at(-1);
+      if (turn) {
+        const count = Math.min(messages.length, 1 + Math.floor(reads++ / 4));
+        turn.status = null; // each message is terminal, but the conversation can still send more
+        turn.assistant = { text: messages.slice(0, count).join("\n\n"), ready: true, final: true, updatedAtMs: turn.user.atMs };
+        if (count === messages.length) h.gwCfg(a).holdTurns = false;
+      }
+      return result;
+    };
+    const id = h.coord.createChatJob(chat("Đếm và gửi từng số"));
+    await until(() => settled(id));
+    expect(job(h, id)).toMatchObject({ state: "completed", resultText: messages.join("\n\n") });
+    expect(h.gwCfg(a).sent).toHaveLength(1);
+  });
+
+  it("collects a late video after a text-only reply", async () => {
+    h = makeHarness({ gw: () => ({ reply: (p) => ({ ...defaultFakeReply(p), text: "I am putting the scene together.", filesLateMs: 400 }) }) });
+    const [a] = await seedAccounts(h, ["Mây"]);
+    const [id] = h.coord.createJobs(textJob("Video đến muộn", { kind: "video" }));
+    await until(() => settled(id));
+    expect(job(h, id)).toMatchObject({ state: "completed", execPath: "http" });
+    expect(h.repo.assetsForJob(id)).toMatchObject([{ kind: "video" }]);
+    expect(h.gwCfg(a).sent).toHaveLength(1);
+  });
+
+  it("live 01/11 + H53-04: a late image is collected; a missing file with an answer is retained for review at the deadline", async () => {
+    h = makeHarness({ gw: () => ({ reply: (p) => ({ ...defaultFakeReply(p), filesLateMs: p.includes("never") ? 60_000 : 400 }) }) });
     await seedAccounts(h, ["Mây"]);
     const [late] = h.coord.createJobs(textJob("ảnh đến muộn"));
     await until(() => settled(late));
@@ -244,7 +279,7 @@ describe("Build 2.0 — chat over the direct channel (R81–R85, R93–R95)", ()
     const [vedit] = h.coord.createJobs({ ...textJob("làm chậm lại"), kind: "video", mode: "reference", referenceIds: [vid.id] });
     await until(() => settled(vedit), 8_000);
     const sentV = h.gwCfg(a).sent!.at(-1)!;
-    expect(sentV.prompt).toMatch(/^Edit the attached video according to this request and return the edited MP4 video/);
+    expect(sentV.prompt).toMatch(/Edit the attached video according to this request and return the edited MP4 video/);
     // 3 MiB MP4 → uploaded to the workspace, then referenced.
     expect(sentV.items[0]).toMatchObject({ type: "file_ref", mime_type: "video/mp4" });
     expect(job(h, vedit).execPath).toBe("http");

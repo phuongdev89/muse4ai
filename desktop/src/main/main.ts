@@ -504,6 +504,7 @@ async function boot(): Promise<void> {
     shrinkImage,
     workAdapterFor: (id, jobId) => TEST ? adapterFor(id) : accounts.workAdapter(id, jobId),
     releaseUiWork: (id, jobId) => { if (!TEST) accounts.releaseWork(id, jobId); },
+    watchHttpThread: TEST ? undefined : (id, jobId, sid, signal) => accounts.watchHttpThread(id, jobId, sid, signal),
     // Vibes provider removed; legacy persisted records remain readable.
     ui: TEST && !TEST_REAL_LOGIN
       ? {

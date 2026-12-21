@@ -8,6 +8,7 @@ import type { SendTurn } from "../../../shared/execution";
 import type { CapabilityKey, JobKind, Quota } from "../../../shared/types";
 import { AbortedError, AdapterError, type MediaRef, type MuseAdapter, type ObserveHooks, type ObserveResult, type ResumeLoginResult, type SubmitHooks, type SubmitResult, type SubmitSpec, sleep, throwIfAborted } from "../types";
 import {
+  APPROVE_THREAD_FN,
   ATTACHMENTS_FN,
   MUSE_TURNS_FN,
   buildMuseExtendMessage,
@@ -15,6 +16,8 @@ import {
   MUSE_EXTEND_TEMPLATE_VERSION,
   buildMessage,
   MARK_UPLOAD_INPUT_FN,
+  OPEN_VIDEO_COVER_FN,
+  READ_VIDEO_PREVIEW_FN,
   MUSE,
   QUOTA_DIALOG_TEXT_FN,
   QUOTA_MENU_POINT_FN,
@@ -335,18 +338,24 @@ export class MuseDriver implements MuseAdapter {
     throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Trang Muse chưa sẵn sàng");
   }
 
-  private async attach(paths: string[], signal: AbortSignal, video = false): Promise<void> {
-    for (const p of paths) if (!fs.existsSync(p)) throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Ảnh tham chiếu không còn trên máy");
+  private async attach(paths: string[], signal: AbortSignal): Promise<number> {
+    let totalBytes = 0;
+    for (const path of paths) {
+      const file = fs.statSync(path, { throwIfNoEntry: false });
+      if (!file?.isFile()) throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Ảnh tham chiếu không còn trên máy");
+      totalBytes += file.size;
+    }
+    const sizeMiB = totalBytes / (1024 * 1024);
+    const until = this.now() + (Math.floor(sizeMiB) + 1) * paths.length * 15_000;
     const marked = await this.page.eval<boolean>(js(MARK_UPLOAD_INPUT_FN, SEL));
     if (!marked) throw new AdapterError("UI_CHANGED", "Không tìm thấy chỗ đính kèm ảnh của Muse");
     const ok = await this.page.setFiles(`[${SEL.uploadMark}="1"]`, paths);
     if (!ok) throw new AdapterError("UI_CHANGED", "Không tìm thấy chỗ đính kèm ảnh của Muse");
-    const until = this.now() + (video ? TIMEOUTS.videoUpload : TIMEOUTS.upload);
     while (this.now() < until) {
       await this.wait(300, signal);
       if (await this.page.eval<boolean>(js(UPLOAD_CONFIRMED_FN, SEL, TEXT.removeAttachment.source))) {
         await this.wait(500, signal);
-        return;
+        return until;
       }
     }
     throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Muse chưa nhận ảnh tham chiếu");
@@ -370,31 +379,44 @@ export class MuseDriver implements MuseAdapter {
     if (v !== message) throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Không nhập được prompt vào Muse");
   }
 
+  private async waitForSendButton(signal: AbortSignal, timeout: number): Promise<void> {
+    const until = this.now() + timeout;
+    let state = "no-button";
+    while (this.now() < until) {
+      throwIfAborted(signal);
+      state = await this.page.eval<string>(js(SEND_BUTTON_FN, SEL, TEXT.send.source));
+      if (state === "ready") return;
+      await this.wait(150, signal);
+    }
+    if (state === "no-button") throw new AdapterError("UI_CHANGED", "Không tìm thấy nút gửi của Muse");
+    throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Nút gửi của Muse chưa bật");
+  }
+
+  private async checkDraftBeforeSend(message: string, signal: AbortSignal): Promise<void> {
+    // The composer may replace its button while waiting for the account's send turn.
+    await this.waitForSendButton(signal, TIMEOUTS.sendButton);
+    const current = await this.page.eval<string>(js(`(sel) => (document.querySelector(sel.textarea) || {}).value || ""`, SEL));
+    if (current !== message) throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Prompt trong ô nhập của Muse bị thay đổi");
+    throwIfAborted(signal);
+  }
+
   async submit(spec: SubmitSpec, hooks: SubmitHooks): Promise<SubmitResult> {
     const { signal } = hooks;
     await this.checkSession(signal);
     await this.load(MUSE.newThread);
     await this.waitReady(signal);
-    if (spec.referencePaths.length) await this.attach(spec.referencePaths, signal, spec.referenceMedia === "video");
+    const attachmentDeadline = spec.referencePaths.length ? await this.attach(spec.referencePaths, signal) : null;
     const message = buildMessage(spec.kind, spec.mode, spec.prompt, spec.referenceMedia);
     await this.typePrompt(message);
 
-    const sendUntil = this.now() + TIMEOUTS.sendButton;
-    let send = "no-button";
-    while (this.now() < sendUntil) {
-      send = await this.page.eval<string>(js(SEND_BUTTON_FN, SEL, TEXT.send.source));
-      if (send === "ready") break;
-      await this.wait(150, signal);
-    }
-    if (send === "no-button") throw new AdapterError("UI_CHANGED", "Không tìm thấy nút gửi của Muse");
-    if (send !== "ready") throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Nút gửi của Muse chưa bật");
-    // Final check right before sending: the prompt must still be exactly ours.
-    const current = await this.page.eval<string>(js(`(sel) => (document.querySelector(sel.textarea) || {}).value || ""`, SEL));
-    if (current !== message) throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Prompt trong ô nhập của Muse bị thay đổi");
+    const sendWait = attachmentDeadline === null ? TIMEOUTS.sendButton : attachmentDeadline - this.now();
+    if (sendWait <= 0) throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Nút gửi của Muse chưa bật");
+    await this.waitForSendButton(signal, sendWait);
     const before = await this.state();
     const turn = await this.d.beforeSend?.(signal);
     try {
       throwIfAborted(signal);
+      await this.checkDraftBeforeSend(message, signal);
       hooks.onBeforeSend();
     } catch (e) {
       turn?.cancel();
@@ -462,6 +484,12 @@ export class MuseDriver implements MuseAdapter {
     });
   }
 
+  private async approveThread(thread: string, signal: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    await this.page.eval(js(APPROVE_THREAD_FN, MUSE.origin, thread)).catch(() => undefined);
+    throwIfAborted(signal);
+  }
+
   async observe(remoteRef: string | null, kind: JobKind, hooks: ObserveHooks): Promise<ObserveResult> {
     const { signal } = hooks;
     let resumed = !!remoteRef && this.pathNow() !== remoteRef;
@@ -480,11 +508,19 @@ export class MuseDriver implements MuseAdapter {
     let lastOtherKey = "";
     let reloaded = false;
     let coverOnly = false;
+    let videoReplySince = 0;
+    let videoReplyKey = "";
+    const openedCovers = new Set<string>();
+    const previews = new Map<string, RawMedia>();
+    let activePreview: { cover: string; until: number } | null = null;
     // Reply in, no usable attachment seen: open the thread once more before judging — a result Muse finished on a page
     // that sat hidden may only show on a fresh load (seen on the reference VPS 27/10/2026). Everything in the
     // job's own thread is ours, so the baseline starts empty, as after a restart.
     const reopenOnce = async (threadRef: string, quietMs: number, why: string): Promise<void> => {
       reloaded = true;
+      activePreview = null;
+      openedCovers.clear();
+      previews.clear();
       this.d.log?.(why, { kind, quietMs });
       await this.reopenThread(threadRef, signal);
       resumed = true;
@@ -503,6 +539,9 @@ export class MuseDriver implements MuseAdapter {
       // The page was rebuilt under us (renderer crash/hang recycle): go back to this job's thread.
       if (remoteRef && this.pathNow() !== remoteRef) {
         await this.reopenThread(remoteRef, signal);
+        activePreview = null;
+        openedCovers.clear();
+        previews.clear();
         resumed = true;
         baseline = new Set<string>();
         baseAgents = 0;
@@ -518,6 +557,11 @@ export class MuseDriver implements MuseAdapter {
         continue;
       }
       if (s.login) throw new AdapterError("SESSION_EXPIRED", "Phiên Muse hết trong lúc chờ kết quả", { afterSend: true });
+      if (!remoteRef && THREAD_PATH_RE.test(s.path)) {
+        remoteRef = s.path;
+        hooks.onRemoteRef?.(s.path);
+      }
+      if (remoteRef) await this.approveThread(remoteRef, signal);
       const elapsed = this.now() - t0;
       const agentReplied = s.agentCount > baseAgents;
 
@@ -527,15 +571,48 @@ export class MuseDriver implements MuseAdapter {
       }
 
       const fresh = s.media.filter((m) => !allSources([m]).some((x) => baseline.has(x)));
-      const wanted = fresh.map((m) => ({ m, src: pickSource(m, kind) })).filter((x) => x.src);
+      const covers = kind === "video" ? fresh.filter((m) => /video/i.test(m.tid) && !pickSource(m, kind)) : [];
+      const pendingCover = covers.find((m) => !previews.has(m.src));
+      if (activePreview) {
+        const preview = await this.page.eval<RawMedia | null>(js(READ_VIDEO_PREVIEW_FN, SEL)).catch(() => null);
+        throwIfAborted(signal);
+        if (preview) {
+          previews.set(activePreview.cover, preview);
+          await this.page.pressEscape();
+          activePreview = null;
+          continue;
+        }
+        if (!covers.some((m) => m.src === activePreview?.cover) || this.now() >= activePreview.until) activePreview = null;
+        else continue;
+      }
+      if (!s.stop && pendingCover && !openedCovers.has(pendingCover.src)) {
+        openedCovers.add(pendingCover.src);
+        const opened = await this.page.eval<boolean>(js(OPEN_VIDEO_COVER_FN, SEL, pendingCover.src)).catch(() => false);
+        if (opened) {
+          activePreview = { cover: pendingCover.src, until: this.now() + TIMEOUTS.videoPreview };
+          continue;
+        }
+      }
+      const playable = [...fresh, ...covers.flatMap((m) => previews.get(m.src) ?? [])];
+      const wanted = [...new Map(playable.flatMap((m) => {
+        const src = pickSource(m, kind);
+        return src ? [[src, { m, src }] as const] : [];
+      })).values()];
       const wantedKey = wanted.map((x) => x.src).join("|");
-      if (wanted.length) {
+      if (kind === "video") {
+        const key = JSON.stringify([s.agentCount, s.agentText, wantedKey, covers.map((m) => m.src)]);
+        if (key !== videoReplyKey) {
+          videoReplyKey = key;
+          videoReplySince = this.now();
+        }
+      }
+      if (wanted.length && !pendingCover) {
         stable = wantedKey === lastKey ? stable + 1 : 1;
         lastKey = wantedKey;
         const sized = wanted.every((x) => x.m.w > 0 && x.m.h > 0);
         // Agent done → accept once sized or stable; stop still shown → only after a longer stable run.
         const settled = s.stop ? stable >= TIMEOUTS.stablePolls + TIMEOUTS.stopGracePolls : sized || stable >= TIMEOUTS.stablePolls;
-        if (settled) {
+        if (settled && (kind !== "video" || this.now() - videoReplySince >= TIMEOUTS.videoReplyQuiet)) {
           const turns = kind === "video" ? await this.turns().catch(() => null) : null;
           return { media: wanted.map((x) => {
             const bindings = turns?.agents.flatMap(a => a.media.filter(m => m.src === x.src && m.output && a.id).map(m => ({ conversation: turns.conversation, turn: a.id, output: m.output }))) ?? [];
@@ -564,9 +641,9 @@ export class MuseDriver implements MuseAdapter {
       if (fresh.length) {
         // Issue #27 — a video attachment whose player has not mounted shows only its cover picture. That is a video
         // still loading, never "an image instead of a video": reopen the thread once, then keep waiting for the file.
-        if (kind === "video" && fresh.some((m) => /video/i.test(m.tid) && !m.vSrc)) {
+        if (pendingCover) {
           coverOnly = true;
-          const ref = remoteRef ?? (s.path.startsWith("/thread/") ? s.path : null);
+          const ref = remoteRef;
           if (quietFor >= TIMEOUTS.refusalGrace[kind] && !reloaded && ref) await reopenOnce(ref, quietFor, "muse video shows only its cover, re-opening thread");
           continue;
         }
@@ -583,14 +660,13 @@ export class MuseDriver implements MuseAdapter {
       const graceOver = quietFor >= TIMEOUTS.refusalGrace[kind] && quietFor >= TIMEOUTS.refusalPolls * TIMEOUTS.pollMs;
       // Muse said its own tool/service failed (upstream 502, INTERNAL …): nothing will arrive — not a refusal (R64).
       if (graceOver && classifyMuseReply(s.agentText) === "provider_error") throw replyError(s.agentText);
-      const threadRef = remoteRef ?? (s.path.startsWith("/thread/") ? s.path : null);
+      const threadRef = remoteRef;
       if (graceOver && !reloaded && threadRef) {
         await reopenOnce(threadRef, quietFor, "muse result not seen after reply, re-opening thread");
         continue;
       }
-      // Says it produced a file, or offers to animate the result — keep waiting for the attachment.
-      if (TEXT.mediaReport.test(s.agentText) || TEXT.mediaOffer.test(s.agentText)) continue;
-      if (graceOver) throw replyError(s.agentText);
+      // Plain text may be followed by another message with the attachment.
+      if (graceOver && classifyMuseReply(s.agentText) === "refused") throw replyError(s.agentText);
     }
     throw new AdapterError("AMBIGUOUS_SUBMIT", coverOnly ? "Muse đã tạo video nhưng trang chưa tải được tệp video" : "Quá thời gian chờ Muse trả kết quả", { afterSend: true });
   }
@@ -666,21 +742,10 @@ export class MuseDriver implements MuseAdapter {
       acceptedUser: null,
     };
     await this.typePrompt(message);
-    const sendUntil = this.now() + TIMEOUTS.sendButton;
-    let send = "no-button";
-    while (this.now() < sendUntil) {
-      send = await this.page.eval<string>(js(SEND_BUTTON_FN, SEL, TEXT.send.source));
-      if (send === "ready") break;
-      await this.wait(150, hooks.signal);
-    }
-    if (send === "no-button") throw new AdapterError("UI_CHANGED", "Không tìm thấy nút gửi của Muse");
-    if (send !== "ready") throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Nút gửi Muse chưa sẵn sàng");
-    const current = await this.page.eval<string>(js(`(sel) => (document.querySelector(sel.textarea) || {}).value || ""`, SEL));
-    if (current !== message) throw new AdapterError("PRE_SUBMIT_TRANSIENT", "Lời nhắn trong ô nhập của Muse bị thay đổi");
-    throwIfAborted(hooks.signal);
+    await this.waitForSendButton(hooks.signal, TIMEOUTS.sendButton);
     const turn = await this.d.beforeSend?.(hooks.signal);
     try {
-      throwIfAborted(hooks.signal);
+      await this.checkDraftBeforeSend(message, hooks.signal);
       hooks.onCheckpoint(checkpoint);
       hooks.onBeforeSend(source.conversation);
     } catch (e) {
@@ -765,6 +830,7 @@ export class MuseDriver implements MuseAdapter {
         checkpoint.acceptedUser = a.acceptedUser;
         hooks.onCheckpoint(checkpoint);
       }
+      await this.approveThread(checkpoint.conversation, hooks.signal);
       if (a.kind === "video") {
         const key = `${a.answerId}|${a.media.output}|${a.media.src}`;
         stable = key === lastKey ? stable + 1 : 1;
@@ -807,7 +873,6 @@ export class MuseDriver implements MuseAdapter {
           lastText = "";
           continue;
         }
-        if (c !== "media_pending") throw new AdapterError("AMBIGUOUS_SUBMIT", `Muse trả lời nhưng không có video kéo dài: “${a.answerText.slice(0, 160)}”`, afterSend);
       }
       await this.wait(TIMEOUTS.pollMs, hooks.signal);
     }

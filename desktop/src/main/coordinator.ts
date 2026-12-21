@@ -45,7 +45,7 @@ import { anyPathSupports, jobNeeds, type AttachmentNeed } from "../shared/pathCa
 import { isShrinkableImage, type FittedImage } from "../shared/imageFit";
 import { CHAT_ATTACH_MAX, CHAT_ATTACH_TOTAL_MAX, validateChatPrompt } from "../shared/chat";
 import { ExecutionManager, type HttpTimings } from "./execution";
-import { GW_CONV_PREFIX, HttpJobRunner, httpSourceFp } from "./httpRunner";
+import { type RunnerOps, GW_CONV_PREFIX, HttpJobRunner, httpSourceFp } from "./httpRunner";
 import type { HttpChannel } from "./adapter/muse/httpChannel";
 import { summarize } from "../shared/batchParse";
 import type {
@@ -134,6 +134,7 @@ export interface CoordinatorDeps {
   /** R99 — each UI run keeps a dedicated page until its last download. */
   workAdapterFor?: (accountId: string, jobId: string) => MuseAdapter;
   releaseUiWork?: (accountId: string, jobId: string) => void;
+  watchHttpThread?: RunnerOps["watchHttpThread"];
   /** rev 6 — the account's Vibes adapter (same profile and proxy, its own page). */
   vibesFor?: (accountId: string) => VibesAdapter;
   ui: AccountUi;
@@ -271,6 +272,7 @@ export class Coordinator {
         this.setAccount(id, { lastActiveAt: this.now(), todayDate: today, todayCount: (a2.todayDate === today ? a2.todayCount : 0) + 1 });
       },
       completeChainStep: (id) => this.completeChainStep(id),
+      watchHttpThread: d.watchHttpThread,
       shrinkImage: this.d.shrinkImage,
       insertMediaAsset: (job, accountId, stored, museSource) => this.insertMuseAsset(job, accountId, { src: "", kind: job.kind === "video" ? "video" : "image", ...(museSource ? { museSource } : {}) }, stored, this.repo.getAccount(accountId)?.alias ?? null),
     });
@@ -1119,7 +1121,15 @@ export class Coordinator {
       if (job.state === "submitted") job = this.setJob(jobId, "generating");
       let result: ObserveResult;
       if (job.state === "generating" || job.state === "downloading" || job.state === "download_retry") {
-        result = await adapter.observe(job.remoteRef, job.kind, { signal: abort.signal, timeoutMs: job.kind !== "video" ? IMAGE_TIMEOUT_MS : job.referenceIds.some((id) => this.repo.getRef(id)?.mime === "video/mp4") ? VIDEO_EDIT_TIMEOUT_MS : VIDEO_TIMEOUT_MS });
+        result = await adapter.observe(job.remoteRef, job.kind, {
+          signal: abort.signal,
+          timeoutMs: job.kind !== "video" ? IMAGE_TIMEOUT_MS : spec.referenceMedia === "video" ? VIDEO_EDIT_TIMEOUT_MS : VIDEO_TIMEOUT_MS,
+          onRemoteRef: (remoteRef) => {
+            throwIfAborted(abort.signal);
+            job = this.repo.updateJob(jobId, { remoteRef }, this.now());
+            this.emitJob(job);
+          },
+        });
       } else return;
       throwIfAborted(abort.signal);
       const wanted = result.media.filter((m) => m.kind === job!.kind);
