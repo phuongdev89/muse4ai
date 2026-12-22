@@ -1119,22 +1119,22 @@ export class Coordinator {
         job = this.setJob(jobId, "submitted", { remoteRef: ref, acceptedAt: this.now() });
       }
       if (job.state === "submitted") job = this.setJob(jobId, "generating");
-      let result: ObserveResult;
-      if (job.state === "generating" || job.state === "checking_history" || job.state === "downloading" || job.state === "download_retry") {
-        result = await adapter.observe(job.remoteRef, job.kind, {
       if (reconcile && job.state === "downloading" && !job.downloadAttempts && job.remoteRef) {
         job = this.setJob(jobId, "checking_history");
       }
+      let result: ObserveResult;
+      if (job.state === "generating" || job.state === "checking_history" || job.state === "downloading" || job.state === "download_retry") {
+        result = await adapter.observe(job.remoteRef, job.kind, {
           signal: abort.signal,
           timeoutMs: job.kind !== "video" ? IMAGE_TIMEOUT_MS : spec.referenceMedia === "video" ? VIDEO_EDIT_TIMEOUT_MS : VIDEO_TIMEOUT_MS,
-          onRemoteRef: (remoteRef) => {
-            throwIfAborted(abort.signal);
-            job = this.repo.updateJob(jobId, { remoteRef }, this.now());
           fromHistory: job.state === "checking_history",
           onHistoryRead: () => {
             throwIfAborted(abort.signal);
             job = this.setJob(jobId, "checking_history");
           },
+          onRemoteRef: (remoteRef) => {
+            throwIfAborted(abort.signal);
+            job = this.repo.updateJob(jobId, { remoteRef }, this.now());
             this.emitJob(job);
           },
         });
