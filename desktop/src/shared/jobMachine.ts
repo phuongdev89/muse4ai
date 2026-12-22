@@ -9,6 +9,7 @@ export const JOB_LABEL: Record<JobState, string> = {
   submitting: "Đang gửi",
   submitted: "Muse đang tạo",
   generating: "Muse đang tạo",
+  checking_history: "Đang kiểm tra lịch sử",
   downloading: "Đang tải về",
   download_retry: "Đang tải về",
   retry_wait: "Chờ thử lại",
@@ -25,10 +26,11 @@ export const IN_FLIGHT: ReadonlySet<JobState> = new Set([
   "submitting",
   "submitted",
   "generating",
+  "checking_history",
   "downloading",
   "download_retry",
 ]);
-export const AFTER_SUBMIT: ReadonlySet<JobState> = new Set(["submitted", "generating", "downloading", "download_retry"]);
+export const AFTER_SUBMIT: ReadonlySet<JobState> = new Set(["submitted", "generating", "checking_history", "downloading", "download_retry"]);
 
 export type JobAction =
   | "cancel"
@@ -51,6 +53,7 @@ const ACTIONS: Record<JobState, JobAction[]> = {
   submitting: [],
   submitted: ["stopWaiting"],
   generating: ["stopWaiting"],
+  checking_history: ["stopWaiting"],
   downloading: [],
   download_retry: [],
   retry_wait: ["retryNow", "cancel"],
@@ -85,11 +88,12 @@ const TRANSITIONS: Record<JobState, JobState[]> = {
   preparing: ["submitting", "retry_wait", "queued", "held", "cancelled", "failed"],
   submitting: ["submitted", "retry_wait", "needs_review", "failed", "queued"],
   submitted: ["generating", "downloading", "needs_review", "failed", "cancelled"],
-  generating: ["downloading", "needs_review", "failed", "cancelled"],
-  downloading: ["completed", "download_retry", "failed", "needs_review"],
-  download_retry: ["downloading", "failed", "needs_review"],
+  generating: ["checking_history", "downloading", "needs_review", "failed", "cancelled"],
+  checking_history: ["downloading", "needs_review", "failed", "cancelled"],
+  downloading: ["checking_history", "completed", "download_retry", "failed", "needs_review"],
+  download_retry: ["checking_history", "downloading", "failed", "needs_review"],
   retry_wait: ["queued", "cancelled", "held"],
-  needs_review: ["downloading", "queued", "cancelled", "completed"],
+  needs_review: ["checking_history", "downloading", "queued", "cancelled", "completed"],
   completed: [],
   failed: ["queued"],
   cancelled: ["queued"],

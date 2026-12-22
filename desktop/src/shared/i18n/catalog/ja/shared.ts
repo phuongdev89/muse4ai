@@ -90,6 +90,7 @@ export default {
   "Muse không đổi tên tệp đã tải lên{value}": "Museはアップロードしたファイルの名前を変更しませんでした{value}",
   "Đang gửi": "送信中",
   "Muse đang tạo": "Museが生成中",
+  "Đang kiểm tra lịch sử": "履歴を確認中",
   "Đang tải về": "ダウンロード中",
   "Chờ thử lại": "再試行待ち",
   "Không thể chuyển lượt từ \"{value}\" sang \"{value2}\"": "ジョブを「{value}」から「{value2}」に移動できません",

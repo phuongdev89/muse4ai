@@ -29,6 +29,7 @@ export const JOB_TONE: Record<JobState, StatusTone> = {
   submitted: "accent",
   generating: "accent",
   downloading: "accent",
+  checking_history: "accent",
   download_retry: "attention",
   retry_wait: "attention",
   needs_review: "attention",

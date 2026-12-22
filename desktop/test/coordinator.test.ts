@@ -218,6 +218,30 @@ describe("errors and recovery", () => {
     expect(job(h, id).errorMessage).toContain("Muse có thể vẫn tạo và tính hạn mức");
   });
 
+  it("imports from history before entering the download stage, without resending", async () => {
+    h = makeHarness({ cfg: () => ({ script: [{ phase: "observe", error: "AMBIGUOUS_SUBMIT" }] }) });
+    const [account] = await seedAccounts(h, ["Mây"]);
+    const [id] = h.coord.createJobs(textJob());
+    await settle(h);
+    expect(job(h, id).state).toBe("needs_review");
+    const adapter = h.adapters.get(account)!;
+    const observe = adapter.observe.bind(adapter);
+    adapter.observe = async (ref, kind, hooks) => {
+      expect(job(h, id)).toMatchObject({ state: "checking_history", downloadAttempts: 0 });
+      expect(hooks.fromHistory).toBe(true);
+      return observe(ref, kind, hooks);
+    };
+    const download = adapter.download.bind(adapter);
+    adapter.download = async (media, signal) => {
+      expect(job(h, id)).toMatchObject({ state: "downloading", downloadAttempts: 1 });
+      return download(media, signal);
+    };
+    expect(h.coord.resolveReview(id, "import").state).toBe("checking_history");
+    await settle(h);
+    expect(job(h, id).state).toBe("completed");
+    expect(adapter.calls.submit).toBe(1);
+  });
+
   it("after-send ambiguous error goes to needs_review (never resubmitted)", async () => {
     h = makeHarness({ cfg: () => ({ script: [{ phase: "submit", error: "AMBIGUOUS_SUBMIT", afterSend: true }] }) });
     const [A] = await seedAccounts(h, ["Mây"]);

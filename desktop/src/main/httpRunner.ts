@@ -201,7 +201,7 @@ export class HttpJobRunner {
         job = this.o.repo.getJob(job.id)!;
       }
       if (job.state === "submitted") job = this.o.setJob(job.id, "generating");
-      if (!["generating", "downloading", "download_retry"].includes(job.state)) return;
+      if (!["generating", "checking_history", "downloading", "download_retry"].includes(job.state)) return;
       if (job.remoteSessionId) stopWatching = this.o.watchHttpThread?.(accountId, job.id, job.remoteSessionId, abort.signal);
       const turn = await this.follow(job.id, accountId, abort.signal, fail);
       if (!turn) return;

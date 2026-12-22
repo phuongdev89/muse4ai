@@ -26,7 +26,7 @@ const HIDE_GRACE_MS = 120;
 const FILTERS: { key: string; label: string; states: JobState[]; kind?: JobKind }[] = [
   { key: "all", label: "Tất cả", states: [] },
   { key: "chat", label: "Hỏi đáp", states: [], kind: "chat" },
-  { key: "running", label: "Đang chạy", states: ["preparing", "submitting", "submitted", "generating", "downloading", "download_retry"] },
+  { key: "running", label: "Đang chạy", states: ["preparing", "submitting", "submitted", "generating", "checking_history", "downloading", "download_retry"] },
   { key: "waiting", label: "Đang chờ", states: ["queued", "held", "retry_wait"] },
   { key: "review", label: "Cần xem", states: ["needs_review"] },
   { key: "failed", label: "Lỗi", states: ["failed"] },

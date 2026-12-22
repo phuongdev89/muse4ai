@@ -119,5 +119,5 @@ export function useJobList(
   };
 }
 
-export const RUNNING_STATES = ["preparing", "submitting", "submitted", "generating", "downloading", "download_retry"] as const;
+export const RUNNING_STATES = ["preparing", "submitting", "submitted", "generating", "checking_history", "downloading", "download_retry"] as const;
 export const WAITING_STATES = ["queued", "held", "retry_wait"] as const;

@@ -341,6 +341,20 @@ describe("MuseDriver.observe", () => {
     await m.d.submit({ ...spec, kind }, hooks());
     return m.d.observe(ref, kind, { signal: new AbortController().signal, timeoutMs });
   };
+  it("ignores results when Muse switches conversations between the URL check and the DOM read", async () => {
+    const other = "/thread/aaaa2a7e-1b2c-4d5e-8f90-1234567890ab";
+    const wrong = { ...img, src: "blob:other", iSrc: "blob:other" };
+    const m = mk({ states: [
+      { path: ref, stop: true },
+      { path: other, agentCount: 1, media: [wrong] },
+      { path: ref, agentCount: 1, media: [img] },
+    ] });
+    await m.d.submit(spec, hooks());
+    const result = await m.d.observe(ref, "image", { signal: new AbortController().signal, timeoutMs: 60_000 });
+    expect(result.media.map((media) => media.src)).toEqual(["blob:img"]);
+    expect(m.log.filter((line) => line === "load https://muse.ai" + ref)).toHaveLength(1);
+    expect(m.clicks()).toBe(1);
+  });
   it("returns the sized image once the agent finished", async () => {
     const r = await obs({ states: [{ path: ref, agentCount: 1, media: [img] }] });
     expect(r.media).toEqual([{ src: "blob:img", kind: "image", width: 1920, height: 1280 }]);
@@ -407,13 +421,27 @@ describe("MuseDriver.observe", () => {
       await m.d.observe(null, "video", { signal: new AbortController().signal, timeoutMs: 120_000, onRemoteRef: (path: string) => discovered.push(path) });
       expect(discovered).toEqual([ref]);
     });
-    it("is never reported as an image: the job waits and ends unverified (not failed) at the timeout", async () => {
+    it("reopens the saved thread once on timeout and collects video without sending again", async () => {
+      const scene: Scene = { states: [{ path: ref, stop: true }, { ...done, stop: true }] };
+      const m = mk(scene);
+      const load = m.page.load;
+      m.page.load = async (url, timeout) => {
+        await load(url, timeout);
+        if (url.endsWith(ref)) scene.states = [{ ...done, media: [video] }];
+      };
+      await m.d.submit({ ...spec, kind: "video" }, hooks());
+      const outcome = await m.d.observe(ref, "video", { signal: new AbortController().signal, timeoutMs: 24_000 });
+      expect(outcome.media.map((entry) => entry.src)).toEqual(["blob:v"]);
+      expect(m.clicks()).toBe(1);
+      expect(m.log.filter((line) => line === "load https://muse.ai" + ref)).toHaveLength(1);
+    });
+    it("a cover still unresolved after the history pass ends unverified", async () => {
       const m = mk({ states: [{ path: ref, stop: true }, { ...done, media: [cover] }] });
       await m.d.submit({ ...spec, kind: "video" }, hooks());
       const e = await m.d.observe(ref, "video", { signal: new AbortController().signal, timeoutMs: 600_000 }).catch((x) => x);
       expect(e.cls).toBe("AMBIGUOUS_SUBMIT");
       expect(e.message).toBe("Muse đã tạo video nhưng trang chưa tải được tệp video");
-      expect(m.log.filter((l) => l === "load https://muse.ai" + ref)).toHaveLength(1);
+      expect(m.log.filter((l) => l === "load https://muse.ai" + ref)).toHaveLength(2);
     });
     it("is collected as soon as the player mounts, however long the cover stood alone", async () => {
       const m = mk({ states: [{ path: ref, stop: true }, ...Array.from({ length: 60 }, () => ({ ...done, media: [cover] })), { ...done, media: [video] }] });

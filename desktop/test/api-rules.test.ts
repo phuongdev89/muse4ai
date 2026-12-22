@@ -141,7 +141,7 @@ describe("job status for agents (§4.8)", () => {
     expect(apiStatus("held")).toBe("queued");
     expect(apiStatus("download_retry")).toBe("running");
     expect(apiStatus("completed")).toBe("succeeded");
-    expect(statesFor("running")).toEqual(["submitting", "submitted", "generating", "downloading", "download_retry"]);
+    expect(statesFor("running")).toEqual(["submitting", "submitted", "generating", "checking_history", "downloading", "download_retry"]);
     expect(isSettled("needs_review")).toBe(true);
     expect(isSettled("generating")).toBe(false);
   });

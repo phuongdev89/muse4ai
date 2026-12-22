@@ -85,7 +85,7 @@ const NO_REASON = "Lượt chạy bị lỗi không rõ nguyên nhân";
 /** A job in one of these states has not been handed to Muse yet. */
 const UNSENT: ReadonlySet<JobState> = new Set(["queued", "held", "retry_wait", "preparing"]);
 /** A job in one of these states is still being worked on. */
-const LIVE: ReadonlySet<JobState> = new Set(["queued", "held", "retry_wait", "preparing", "submitting", "submitted", "generating", "downloading", "download_retry"]);
+const LIVE: ReadonlySet<JobState> = new Set(["queued", "held", "retry_wait", "preparing", "submitting", "submitted", "generating", "checking_history", "downloading", "download_retry"]);
 
 /** A job in one of these states cannot be stopped: its send, or the download of its answer, is under way. */
 const IN_THE_AIR: ReadonlySet<JobState> = new Set(["submitting", "downloading", "download_retry"]);

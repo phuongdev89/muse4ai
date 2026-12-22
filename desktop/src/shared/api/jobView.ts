@@ -18,6 +18,7 @@ const STATUS: Record<JobState, ApiJobStatus> = {
   submitting: "running",
   submitted: "running",
   generating: "running",
+  checking_history: "running",
   downloading: "running",
   download_retry: "running",
   needs_review: "needs_review",

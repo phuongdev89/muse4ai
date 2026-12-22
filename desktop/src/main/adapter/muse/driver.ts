@@ -490,9 +490,14 @@ export class MuseDriver implements MuseAdapter {
     throwIfAborted(signal);
   }
 
-  async observe(remoteRef: string | null, kind: JobKind, hooks: ObserveHooks): Promise<ObserveResult> {
+  observe(remoteRef: string | null, kind: JobKind, hooks: ObserveHooks): Promise<ObserveResult> {
+    return this.observeThread(remoteRef, kind, hooks, hooks.fromHistory === true);
+  }
+
+  private async observeThread(remoteRef: string | null, kind: JobKind, hooks: ObserveHooks, historyPass: boolean): Promise<ObserveResult> {
     const { signal } = hooks;
-    let resumed = !!remoteRef && this.pathNow() !== remoteRef;
+    throwIfAborted(signal);
+    let resumed = !!remoteRef && (historyPass || this.pathNow() !== remoteRef);
     if (resumed && remoteRef) await this.reopenThread(remoteRef, signal);
     // A thread is created fresh per job, so after a restart everything in it is ours (empty baseline).
     const key = remoteRef ?? "pending";
@@ -506,7 +511,7 @@ export class MuseDriver implements MuseAdapter {
     let lastText = "";
     let otherStable = 0;
     let lastOtherKey = "";
-    let reloaded = false;
+    let reloaded = historyPass;
     let coverOnly = false;
     let videoReplySince = 0;
     let videoReplyKey = "";
@@ -521,6 +526,7 @@ export class MuseDriver implements MuseAdapter {
       activePreview = null;
       openedCovers.clear();
       previews.clear();
+      videoReplyKey = "";
       this.d.log?.(why, { kind, quietMs });
       await this.reopenThread(threadRef, signal);
       resumed = true;
@@ -536,17 +542,9 @@ export class MuseDriver implements MuseAdapter {
     while (this.now() - t0 < hooks.timeoutMs) {
       throwIfAborted(signal);
       await this.wait(TIMEOUTS.pollMs, signal);
-      // The page was rebuilt under us (renderer crash/hang recycle): go back to this job's thread.
+      // Recover a recycled page or a conversation switch before reading any output.
       if (remoteRef && this.pathNow() !== remoteRef) {
-        await this.reopenThread(remoteRef, signal);
-        activePreview = null;
-        openedCovers.clear();
-        previews.clear();
-        resumed = true;
-        baseline = new Set<string>();
-        baseAgents = 0;
-        stable = 0;
-        lastKey = "";
+        await reopenOnce(remoteRef, 0, "muse work page changed, restoring managed thread");
         continue;
       }
       let s: PageState;
@@ -557,6 +555,11 @@ export class MuseDriver implements MuseAdapter {
         continue;
       }
       if (s.login) throw new AdapterError("SESSION_EXPIRED", "Phiên Muse hết trong lúc chờ kết quả", { afterSend: true });
+      // The SPA can change its conversation between the URL check and the DOM read.
+      if (remoteRef && s.path !== remoteRef) {
+        await reopenOnce(remoteRef, 0, "muse result read on a different thread, restoring managed thread");
+        continue;
+      }
       if (!remoteRef && THREAD_PATH_RE.test(s.path)) {
         remoteRef = s.path;
         hooks.onRemoteRef?.(s.path);
@@ -614,6 +617,7 @@ export class MuseDriver implements MuseAdapter {
         const settled = s.stop ? stable >= TIMEOUTS.stablePolls + TIMEOUTS.stopGracePolls : sized || stable >= TIMEOUTS.stablePolls;
         if (settled && (kind !== "video" || this.now() - videoReplySince >= TIMEOUTS.videoReplyQuiet)) {
           const turns = kind === "video" ? await this.turns().catch(() => null) : null;
+          if (remoteRef && (this.pathNow() !== remoteRef || (turns?.conversation && turns.conversation !== remoteRef))) continue;
           return { media: wanted.map((x) => {
             const bindings = turns?.agents.flatMap(a => a.media.filter(m => m.src === x.src && m.output && a.id).map(m => ({ conversation: turns.conversation, turn: a.id, output: m.output }))) ?? [];
             return { src: x.src, kind: kind === "video" ? ("video" as const) : ("image" as const), width: x.m.w || undefined, height: x.m.h || undefined, ...(bindings.length === 1 ? { museSource: bindings[0] } : {}) };
@@ -667,6 +671,12 @@ export class MuseDriver implements MuseAdapter {
       }
       // Plain text may be followed by another message with the attachment.
       if (graceOver && classifyMuseReply(s.agentText) === "refused") throw replyError(s.agentText);
+    }
+    // Import from the saved thread before asking for review. This pass only reads the existing conversation.
+    if (!historyPass && kind === "video" && remoteRef && THREAD_PATH_RE.test(remoteRef)) {
+      hooks.onHistoryRead?.();
+      this.d.log?.("muse video timed out, checking saved history", { kind });
+      return this.observeThread(remoteRef, kind, { ...hooks, timeoutMs: TIMEOUTS.videoHistoryRead }, true);
     }
     throw new AdapterError("AMBIGUOUS_SUBMIT", coverOnly ? "Muse đã tạo video nhưng trang chưa tải được tệp video" : "Quá thời gian chờ Muse trả kết quả", { afterSend: true });
   }

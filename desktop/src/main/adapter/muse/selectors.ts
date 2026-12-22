@@ -128,6 +128,7 @@ export const TIMEOUTS = {
    */
   wakePoll: 60_000,
   wakeRepeat: 10_000,
+  videoHistoryRead: 90_000,
   evalDefault: 20_000,
   download: 180_000,
   downloadTries: 4,

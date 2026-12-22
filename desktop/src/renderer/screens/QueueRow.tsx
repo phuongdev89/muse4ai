@@ -19,7 +19,7 @@ import { AnswerBody } from "./ChatResult";
 
 export const KIND_LABEL: Record<JobKind, string> = { image: "Ảnh", video: "Video", chat: "Hỏi đáp" };
 
-const RUNNING = new Set<Job["state"]>(["preparing", "submitting", "submitted", "generating", "downloading", "download_retry"]);
+const RUNNING = new Set<Job["state"]>(["preparing", "submitting", "submitted", "generating", "checking_history", "downloading", "download_retry"]);
 const WAITING = new Set<Job["state"]>(["queued", "held", "retry_wait"]);
 
 export const isRunning = (j: Pick<Job, "state">) => RUNNING.has(j.state);

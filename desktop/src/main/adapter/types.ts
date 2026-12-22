@@ -62,6 +62,8 @@ export interface ObserveHooks {
   signal: AbortSignal;
   timeoutMs: number;
   onRemoteRef?: (ref: string) => void;
+  fromHistory?: boolean;
+  onHistoryRead?: () => void;
 }
 
 export class AdapterError extends Error {

@@ -194,7 +194,7 @@ interface Lease {
 /** R102 — how long a proxy change keeps the account locked while the user is asked “Dừng chờ”. */
 const PROXY_ASK_HOLD_MS = 2 * 60_000;
 
-const PROGRESS_STATES: JobState[] = ["submitted", "generating", "downloading", "download_retry"];
+const PROGRESS_STATES: JobState[] = ["submitted", "generating", "checking_history", "downloading", "download_retry"];
 
 export class Coordinator {
   repo: Repo;
@@ -405,7 +405,7 @@ export class Coordinator {
     const interrupted = this.repo.closeOpenAttempts(now, "app đóng trước khi bước này xong");
     // A conversation whose turn is held by a job that already ended would refuse every next turn (conversation_busy).
     const freedTurns = this.repo.releaseFinishedConversationTurns();
-    const nonTerminal = this.repo.jobsInStates(["queued", "held", "preparing", "submitting", "submitted", "generating", "downloading", "download_retry", "retry_wait", "needs_review"]);
+    const nonTerminal = this.repo.jobsInStates(["queued", "held", "preparing", "submitting", "submitted", "generating", "checking_history", "downloading", "download_retry", "retry_wait", "needs_review"]);
     for (const j of nonTerminal) {
       if (j.state !== "needs_review") recovered++;
       if (j.state === "preparing") this.setJob(j, "queued", { accountId: null });
@@ -419,7 +419,7 @@ export class Coordinator {
       if (a.state === "busy" || a.state === "logging_in" || a.state === "takeover") this.setAccount(a.id, { state: "ready", stateUntil: null });
     }
     const review = this.repo.countJobs(["needs_review"]);
-    this.media().cleanupOrphans(new Set(this.repo.jobsInStates(["submitting", "submitted", "generating", "downloading", "download_retry"]).map((j) => j.id)));
+    this.media().cleanupOrphans(new Set(this.repo.jobsInStates(["submitting", "submitted", "generating", "checking_history", "downloading", "download_retry"]).map((j) => j.id)));
     this.recovered = recovered > 0 || review > 0 ? { recovered, review } : null;
     this.d.log("info", "recovery", "restored queue", { recovered, review, interrupted, freedTurns, at: now });
   }
@@ -842,7 +842,7 @@ export class Coordinator {
     const globalCap = clampInt(s.globalConcurrency, GLOBAL_CONCURRENCY_RANGE, EXEC_DEFAULTS.globalConcurrency);
     const uiPagesCap = clampInt(s.concurrencyUiPages, UI_PAGES_RANGE, EXEC_DEFAULTS.uiPages);
     // 1) Reconcile orphans (jobs past submit without a live task) on their own account first, on the path they were sent.
-    for (const j of this.repo.jobsInStates(["submitting", "submitted", "generating", "downloading", "download_retry"])) {
+    for (const j of this.repo.jobsInStates(["submitting", "submitted", "generating", "checking_history", "downloading", "download_retry"])) {
       if (j.site === "vibes" && !this.d.vibesFor) continue;
       if (this.running.size >= globalCap) break;
       if (this.running.has(j.id) || !j.accountId) continue;
@@ -1120,13 +1120,21 @@ export class Coordinator {
       }
       if (job.state === "submitted") job = this.setJob(jobId, "generating");
       let result: ObserveResult;
-      if (job.state === "generating" || job.state === "downloading" || job.state === "download_retry") {
+      if (job.state === "generating" || job.state === "checking_history" || job.state === "downloading" || job.state === "download_retry") {
         result = await adapter.observe(job.remoteRef, job.kind, {
+      if (reconcile && job.state === "downloading" && !job.downloadAttempts && job.remoteRef) {
+        job = this.setJob(jobId, "checking_history");
+      }
           signal: abort.signal,
           timeoutMs: job.kind !== "video" ? IMAGE_TIMEOUT_MS : spec.referenceMedia === "video" ? VIDEO_EDIT_TIMEOUT_MS : VIDEO_TIMEOUT_MS,
           onRemoteRef: (remoteRef) => {
             throwIfAborted(abort.signal);
             job = this.repo.updateJob(jobId, { remoteRef }, this.now());
+          fromHistory: job.state === "checking_history",
+          onHistoryRead: () => {
+            throwIfAborted(abort.signal);
+            job = this.setJob(jobId, "checking_history");
+          },
             this.emitJob(job);
           },
         });
@@ -1327,7 +1335,7 @@ export class Coordinator {
         job = this.setJob(jobId, "submitted", { acceptedAt: job.acceptedAt ?? this.now() });
       }
       if (job.state === "submitted") job = this.setJob(jobId, "generating");
-      if (!(job.state === "generating" || job.state === "downloading" || job.state === "download_retry")) return;
+      if (!(job.state === "generating" || job.state === "checking_history" || job.state === "downloading" || job.state === "download_retry")) return;
       const result = await adapter.observe(job.remoteRef!, { signal: abort.signal, timeoutMs: VIDEO_TIMEOUT_MS });
       throwIfAborted(abort.signal);
       const wanted = result.media.filter((m) => m.kind === "video");
@@ -1581,7 +1589,7 @@ export class Coordinator {
       this.notifyChainEnd(chain.id);
     } else if (job.state === "cancelled" && (live || chain.status === "needs_review")) {
       this.repo.updateChain(chain.id, { status: "stopped", reason: from === "needs_review" ? `Đã bỏ lần ${k}` : `Lần ${k} đã huỷ` }, now);
-    } else if ((job.state === "queued" || job.state === "downloading") && from === "needs_review" && chain.status === "needs_review") {
+    } else if ((job.state === "queued" || job.state === "checking_history") && from === "needs_review" && chain.status === "needs_review") {
       this.repo.updateChain(chain.id, { status: "running", reason: null }, now);
     } else if (job.state === "completed") {
       return; // handled by completeChainStep inside its transaction
@@ -1696,7 +1704,7 @@ export class Coordinator {
     if (c.status === "completed" || c.status === "stopped" || c.status === "cancelled") throw new CommandError("Chuỗi đã dừng", "state");
     this.repo.updateChain(id, { status: "cancelled", reason: "Anh đã dừng chuỗi" }, this.now());
     const cur = c.currentJobId ? this.repo.getJob(c.currentJobId) : null;
-    if (cur && ["queued", "held", "retry_wait", "preparing", "submitted", "generating", "needs_review"].includes(cur.state)) this.cancelJob(cur.id);
+    if (cur && ["queued", "held", "retry_wait", "preparing", "submitted", "generating", "checking_history", "needs_review"].includes(cur.state)) this.cancelJob(cur.id);
     if (c.site === "muse") this.repo.releaseMuseConversation(id);
     this.emitChain(id);
     return this.chainView(this.repo.getChain(id)!);
@@ -2061,7 +2069,7 @@ export class Coordinator {
       r?.abort.abort();
       return out;
     }
-    if (j.state === "submitted" || j.state === "generating") {
+    if (j.state === "submitted" || j.state === "generating" || j.state === "checking_history") {
       // R9 — stop waiting locally; Muse may still generate and count quota.
       const r = this.running.get(jobId);
       const out = this.setJob(j, "cancelled", {
@@ -2141,7 +2149,7 @@ export class Coordinator {
       return out;
     }
     if (!j.remoteRef || !j.accountId) throw new CommandError(j.site === "vibes" ? "Không có mã lượt Vibes để kiểm lại" : "Không có liên kết tới lượt bên Muse để nhập lại", "state");
-    const out = this.setJob(j, "downloading", { errorClass: null, errorMessage: null });
+    const out = this.setJob(j, "checking_history", { errorClass: null, errorMessage: null });
     this.requestSchedule();
     return out;
   }
@@ -3155,7 +3163,7 @@ export class Coordinator {
   }
 
   inFlightCount(): number {
-    return this.repo.countJobs(["preparing", "submitting", "submitted", "generating", "downloading", "download_retry"]);
+    return this.repo.countJobs(["preparing", "submitting", "submitted", "generating", "checking_history", "downloading", "download_retry"]);
   }
 
   pauseAll(): void {

@@ -573,7 +573,7 @@ async function boot(): Promise<void> {
   if (TEST && process.env.MUSE4AI_TEST_VERIFIED) {
     coord.testSetVerified(Object.fromEntries(process.env.MUSE4AI_TEST_VERIFIED.split(",").map((k) => [k.trim(), true])) as Partial<Record<CapabilityKey, boolean>>);
   }
-  media.cleanupOrphans(new Set(repo.jobsInStates(["downloading", "download_retry"]).map((j) => j.id)));
+  media.cleanupOrphans(new Set(repo.jobsInStates(["checking_history", "downloading", "download_retry"]).map((j) => j.id)));
 
   // Test mode: a build machine has no desktop trash, so E2E names a folder that stands in for it. The file is moved
   // there (it can be taken back, like from the real trash); a folder that does not exist is the OS refusing the move.

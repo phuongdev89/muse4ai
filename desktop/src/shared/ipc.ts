@@ -26,7 +26,7 @@ const taskCode = z.string().min(1).max(20);
 const profilePath = z.string().min(1).max(600);
 /** 32 000 characters may take up to twice as many UTF-16 units: the shared validator counts characters (AC-TSK-01). */
 const taskText = z.string().max(64_000);
-const jobState = z.enum(["queued", "held", "preparing", "submitting", "submitted", "generating", "downloading", "download_retry", "retry_wait", "needs_review", "completed", "failed", "cancelled"]);
+const jobState = z.enum(["queued", "held", "preparing", "submitting", "submitted", "generating", "checking_history", "downloading", "download_retry", "retry_wait", "needs_review", "completed", "failed", "cancelled"]);
 
 export const COMMANDS = {
   "app.snapshot": z.object({}),

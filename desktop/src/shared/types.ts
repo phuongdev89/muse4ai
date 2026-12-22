@@ -18,6 +18,7 @@ export type JobState =
   | "submitting"
   | "submitted"
   | "generating"
+  | "checking_history"
   | "downloading"
   | "download_retry"
   | "retry_wait"

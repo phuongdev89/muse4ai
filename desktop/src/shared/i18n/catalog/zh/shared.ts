@@ -99,6 +99,7 @@ export default {
   // shared/jobMachine.ts
   "Đang gửi": "发送中",
   "Muse đang tạo": "Muse 生成中",
+  "Đang kiểm tra lịch sử": "正在检查历史记录",
   "Đang tải về": "下载中",
   "Chờ thử lại": "等待重试",
   "Không thể chuyển lượt từ \"{value}\" sang \"{value2}\"": "无法将任务从 \"{value}\" 转到 \"{value2}\"",

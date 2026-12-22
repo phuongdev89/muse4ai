@@ -100,6 +100,7 @@ export default {
   // shared/jobMachine.ts
   "Đang gửi": "Sending",
   "Muse đang tạo": "Muse is generating",
+  "Đang kiểm tra lịch sử": "Checking history",
   "Đang tải về": "Downloading",
   "Chờ thử lại": "Waiting to retry",
   "Không thể chuyển lượt từ \"{value}\" sang \"{value2}\"": "Cannot move job from \"{value}\" to \"{value2}\"",
